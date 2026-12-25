@@ -9,6 +9,7 @@ on:
 
 permissions:
   issues: write
+  actions: write # for "Keep schedules on"
 
 jobs:
   check:
@@ -26,15 +27,34 @@ jobs:
             echo "::warning::SUPABASE_SECRET_KEY secret is not set; skipping."
             echo "n=skip" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          range=$(curl -sf -o /dev/null -D - "$SUPABASE_URL/rest/v1/reports?status=eq.pending&select=id" \
+          headers=$(curl -s --retry 3 --retry-all-errors --max-time 30 -o /dev/null -D - "$SUPABASE_URL/rest/v1/reports?status=eq.pending&select=id" \
             -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" \
-            -H "Prefer: count=exact" -H "Range: 0-0" | grep -i '^content-range' | tr -d '\r')
-          n="${range##*/}"
+            -H "Prefer: count=exact" -H "Range: 0-0" | tr -d '\r') || true
+          n=$(echo "$headers" | sed -n 's|^content-range:.*/\([0-9][0-9]*\)$|\1|Ip' | tail -1)
+          if [ -z "$n" ]; then
+            echo "::error::Supabase did not return a count. Response: $(echo "$headers" | grep '^HTTP' | tail -1)"
+            n=down
+          fi
           echo "Pending: $n"
           echo "n=$n" >> "$GITHUB_OUTPUT"
 
-      - name: Update review issue
+      # One issue (= one email) while the database is unreachable, closed when it is back.
+      - name: Update database issue
         if: steps.count.outputs.n != 'skip'
+        env:
+          N: ${{ steps.count.outputs.n }}
+        run: |
+          gh label create database --color b60205 --description "Supabase is not responding" --force >/dev/null
+          number=$(gh issue list --label database --state open --json number --jq '.[0].number // empty')
+          if [ "$N" = down ] && [ -z "$number" ]; then
+            gh issue create --title "Database is not responding" --label database \
+              --body "Votes and tips on the site are not working. The free Supabase project may be paused: open https://supabase.com/dashboard and restore it."
+          elif [ "$N" != down ] && [ -n "$number" ]; then
+            gh issue close "$number" --comment "Database is back."
+          fi
+
+      - name: Update review issue
+        if: steps.count.outputs.n != 'skip' && steps.count.outputs.n != 'down'
         env:
           N: ${{ steps.count.outputs.n }}
         run: |
@@ -58,3 +78,12 @@ jobs:
           elif [ -n "$number" ]; then
             gh issue close "$number" --comment "All caught up 🎉"
           fi
+
+      # GitHub turns off schedules after 60 days without a commit, which would let Supabase pause.
+      # Re-enabling them resets that clock.
+      - name: Keep schedules on
+        if: always()
+        run: |
+          for w in reports-check.yml deploy.yml; do
+            gh api -X PUT "repos/$GH_REPO/actions/workflows/$w/enable"
+          done
